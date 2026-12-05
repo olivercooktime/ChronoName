@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
@@ -24,9 +25,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,17 +41,64 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
-import coil.request.ImageRequest
+import coil.imageLoader
+import com.chrononame.app.data.media.buildThumbnailImageRequest
+import com.chrononame.app.data.media.prefetchThumbnailsIfMissing
 import com.chrononame.app.domain.model.AlbumItem
+import kotlinx.coroutines.flow.distinctUntilChanged
+
+private val AlbumRowShape = RoundedCornerShape(14.dp)
+private val AlbumCoverShape = RoundedCornerShape(10.dp)
+private const val ALBUM_ROW_CONTENT_TYPE = 0
+private const val ALBUM_PREFETCH_COUNT = 20
 
 @Composable
 fun AlbumDrawerContent(
     albums: List<AlbumItem>,
-    currentAlbum: AlbumItem,
+    currentAlbumBucketId: String?,
     isLoading: Boolean,
     onSelectAlbum: (AlbumItem) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) { context.imageLoader }
+    val listState = rememberLazyListState()
+
+    // Warm the top album covers into GPU RAM as soon as the album list arrives
+    LaunchedEffect(albums) {
+        if (albums.isEmpty()) return@LaunchedEffect
+        val initialUris = ArrayList<String>(minOf(albums.size, ALBUM_PREFETCH_COUNT))
+        val end = minOf(albums.size, ALBUM_PREFETCH_COUNT)
+        for (i in 0 until end) {
+            albums[i].coverUri?.let { initialUris.add(it) }
+        }
+        if (initialUris.isNotEmpty()) {
+            prefetchThumbnailsIfMissing(context, imageLoader, initialUris)
+        }
+    }
+
+    // Look-ahead prefetch as the user scrolls through long album lists
+    LaunchedEffect(listState, albums) {
+        if (albums.size <= ALBUM_PREFETCH_COUNT) return@LaunchedEffect
+        snapshotFlow {
+            listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        }
+            .distinctUntilChanged()
+            .collect { lastVisible ->
+                val start = (lastVisible + 1).coerceAtLeast(0)
+                val end = (lastVisible + 16).coerceAtMost(albums.lastIndex)
+                if (start <= end) {
+                    val uris = ArrayList<String>(end - start + 1)
+                    for (i in start..end) {
+                        albums[i].coverUri?.let { uris.add(it) }
+                    }
+                    if (uris.isNotEmpty()) {
+                        prefetchThumbnailsIfMissing(context, imageLoader, uris)
+                    }
+                }
+            }
+    }
+
     ModalDrawerSheet(
         modifier = modifier
             .width(308.dp)
@@ -90,6 +140,7 @@ fun AlbumDrawerContent(
             )
 
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f),
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -97,12 +148,13 @@ fun AlbumDrawerContent(
                 items(
                     items = albums,
                     key = { it.bucketId ?: "__all_photos__" },
+                    contentType = { ALBUM_ROW_CONTENT_TYPE },
                 ) { album ->
-                    val isCurrent = album.bucketId == currentAlbum.bucketId
+                    val isCurrent = album.bucketId == currentAlbumBucketId
                     AlbumDrawerRow(
                         album = album,
                         isSelected = isCurrent,
-                        onClick = { onSelectAlbum(album) },
+                        onSelectAlbum = onSelectAlbum,
                     )
                 }
             }
@@ -114,99 +166,88 @@ fun AlbumDrawerContent(
 private fun AlbumDrawerRow(
     album: AlbumItem,
     isSelected: Boolean,
-    onClick: () -> Unit,
+    onSelectAlbum: (AlbumItem) -> Unit,
 ) {
-    val containerColor = if (isSelected) {
-        MaterialTheme.colorScheme.primaryContainer
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerLow
-    }
-
-    val titleColor = if (isSelected) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        MaterialTheme.colorScheme.onSurface
-    }
-
+    val colors = MaterialTheme.colorScheme
+    val containerColor = if (isSelected) colors.primaryContainer else colors.surfaceContainerLow
+    val titleColor = if (isSelected) colors.onPrimaryContainer else colors.onSurface
     val subtitleColor = if (isSelected) {
-        MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.78f)
+        colors.onPrimaryContainer.copy(alpha = 0.78f)
     } else {
-        MaterialTheme.colorScheme.onSurfaceVariant
+        colors.onSurfaceVariant
     }
 
-    Surface(
-        color = containerColor,
-        shape = RoundedCornerShape(14.dp),
+    val context = LocalContext.current
+    val coverRequest = remember(album.coverUri) {
+        album.coverUri?.let { uri -> buildThumbnailImageRequest(context, uri) }
+    }
+
+    // Lightweight Row instead of Material Surface avoids per-row CompositionLocal / elevation overhead
+    Row(
         modifier = Modifier
             .fillMaxWidth()
             .semantics { selected = isSelected }
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
+            .clip(AlbumRowShape)
+            .background(containerColor)
+            .clickable { onSelectAlbum(album) }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
+        // Album cover thumbnail (shares GPU RAM + F2FS disk cache with photo grid)
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .size(52.dp)
+                .clip(AlbumCoverShape)
+                .background(colors.surfaceContainerHigh),
+            contentAlignment = Alignment.Center,
         ) {
-            // Album cover thumbnail
-            Box(
-                modifier = Modifier
-                    .size(52.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.surfaceContainerHigh),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (album.coverUri != null) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(LocalContext.current)
-                            .data(album.coverUri)
-                            .size(160)
-                            .crossfade(true)
-                            .build(),
-                        contentDescription = album.name,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.matchParentSize(),
-                    )
-                } else {
-                    Icon(
-                        imageVector = AppIcons.PhotoLibrary,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp),
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = album.name,
-                    style = MaterialTheme.typography.titleSmall.copy(
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                    ),
-                    color = titleColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+            if (coverRequest != null) {
+                AsyncImage(
+                    model = coverRequest,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.matchParentSize(),
                 )
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = "${album.photoCount} 张",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = subtitleColor,
-                )
-            }
-
-            if (isSelected) {
-                Spacer(modifier = Modifier.width(8.dp))
+            } else {
                 Icon(
-                    imageVector = Icons.Rounded.Check,
-                    contentDescription = "当前相册",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(20.dp),
+                    imageVector = AppIcons.PhotoLibrary,
+                    contentDescription = null,
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp),
                 )
             }
+        }
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = album.name,
+                style = if (isSelected) {
+                    MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                } else {
+                    MaterialTheme.typography.titleSmall
+                },
+                color = titleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "${album.photoCount} 张",
+                style = MaterialTheme.typography.bodySmall,
+                color = subtitleColor,
+            )
+        }
+
+        if (isSelected) {
+            Spacer(modifier = Modifier.width(8.dp))
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = "当前相册",
+                tint = colors.primary,
+                modifier = Modifier.size(20.dp),
+            )
         }
     }
 }

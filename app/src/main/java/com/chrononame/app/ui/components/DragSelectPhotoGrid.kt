@@ -1,9 +1,7 @@
 package com.chrononame.app.ui.components
 
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
@@ -31,7 +29,6 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -41,64 +38,59 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
-import coil.request.ImageRequest
-import com.chrononame.app.domain.model.BrowseMode
+import coil.imageLoader
+import com.chrononame.app.data.media.buildThumbnailImageRequest
+import com.chrononame.app.data.media.prefetchThumbnailsIfMissing
 import com.chrononame.app.domain.model.NamingDefaults
 import com.chrononame.app.domain.model.PhotoItem
+import com.chrononame.app.ui.state.GalleryGridEntry
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
-import java.time.LocalDate
-import java.time.format.DateTimeFormatter
-import java.util.Locale
 
-private sealed interface GalleryGridEntry {
-    val gridKey: String
+private val SelectedTileShape = RoundedCornerShape(10.dp)
+private val DayPillShape = RoundedCornerShape(999.dp)
+private val UnselectedBadgeScrim = Color.Black.copy(alpha = 0.35f)
+private val UnselectedBadgeBorder = Color.White.copy(alpha = 0.9f)
 
-    data class DateHeader(
-        val date: LocalDate,
-        val photoIds: List<Long>,
-    ) : GalleryGridEntry {
-        override val gridKey: String = "header_$date"
-    }
-
-    data class PhotoTile(
-        val photo: PhotoItem,
-        val photoIndex: Int,
-    ) : GalleryGridEntry {
-        override val gridKey: String = "photo_${photo.id}"
-    }
-}
+private const val CONTENT_TYPE_DATE_HEADER = 0
+private const val CONTENT_TYPE_PHOTO_TILE = 1
+private const val PREFETCH_AHEAD_TILES = 36
+private const val PREFETCH_BEHIND_TILES = 12
+private const val LOAD_MORE_THRESHOLD_ENTRIES = 80
 
 /**
- * Photo gallery grid with:
+ * High-framerate (120Hz) photo gallery grid with:
  * - Hard maximum of 5 columns per row ("每行最多 5 张")
- * - Incremental pagination trigger when approaching bottom
- * - RECENT continuous grid or BY_DATE grouped grid with one-tap select-all-for-day
+ * - Precomputed grid entries (built off the main thread in ViewModel)
+ * - Directional look-ahead thumbnail prefetching into GPU RAM cache
+ * - Zero per-cell animation/clip overhead during normal browsing
  * - Tap for full-screen preview; long-press to enter multi-select + smooth drag-to-select with edge auto-scroll
  */
 @Composable
 fun DragSelectPhotoGrid(
     photos: List<PhotoItem>,
-    browseMode: BrowseMode,
+    entries: List<GalleryGridEntry>,
     columns: Int,
     isSelectionMode: Boolean,
     selectedPhotoIds: Set<Long>,
     isLoadingMore: Boolean,
     hasMorePhotos: Boolean,
-    contentBottomPadding: androidx.compose.ui.unit.Dp,
+    contentBottomPadding: Dp,
     onPhotoTap: (photoIndex: Int, photoId: Long) -> Unit,
     onApplyDragSelection: (Set<Long>) -> Unit,
     onToggleDaySelection: (List<Long>) -> Unit,
@@ -107,12 +99,10 @@ fun DragSelectPhotoGrid(
     gridState: LazyGridState = rememberLazyGridState(),
 ) {
     val safeColumns = columns.coerceIn(NamingDefaults.MIN_GRID_COLUMNS, NamingDefaults.MAX_GRID_COLUMNS)
+    val context = LocalContext.current
+    val imageLoader = remember(context) { context.imageLoader }
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
-
-    val entries: List<GalleryGridEntry> = remember(photos, browseMode) {
-        buildGridEntries(photos, browseMode)
-    }
 
     // Keep latest lambdas and state accessible inside long-lived pointerInput gesture detector
     val latestEntries by rememberUpdatedState(entries)
@@ -132,12 +122,75 @@ fun DragSelectPhotoGrid(
         }
     }
 
-    // Trigger incremental pagination when nearing the end of loaded photos
+    // Proactive directional thumbnail prefetch: warms GPU MemoryCache 8-10 rows ahead of scroll
+    LaunchedEffect(gridState, entries, safeColumns) {
+        if (entries.isEmpty()) return@LaunchedEffect
+        var lastFirstIndex = 0
+        snapshotFlow {
+            val layoutInfo = gridState.layoutInfo
+            val visible = layoutInfo.visibleItemsInfo
+            if (visible.isEmpty()) {
+                0 to minOf(entries.lastIndex, PREFETCH_AHEAD_TILES)
+            } else {
+                val first = visible.first().index
+                val last = visible.last().index
+                // Quantize by row to avoid redundant work within the same row
+                (first / safeColumns) to (last / safeColumns)
+            }
+        }
+            .distinctUntilChanged()
+            .collect { (firstRow, lastRow) ->
+                val firstVisible = firstRow * safeColumns
+                val lastVisible = ((lastRow + 1) * safeColumns).coerceAtMost(entries.lastIndex)
+                val scrollingDown = firstVisible >= lastFirstIndex
+                lastFirstIndex = firstVisible
+
+                val prefetchStart: Int
+                val prefetchEnd: Int
+                if (scrollingDown) {
+                    prefetchStart = (lastVisible + 1).coerceAtLeast(0)
+                    prefetchEnd = (lastVisible + PREFETCH_AHEAD_TILES).coerceAtMost(entries.lastIndex)
+                } else {
+                    prefetchStart = (firstVisible - PREFETCH_AHEAD_TILES).coerceAtLeast(0)
+                    prefetchEnd = (firstVisible - 1).coerceAtMost(entries.lastIndex)
+                }
+
+                val urisToPrefetch = ArrayList<String>(PREFETCH_AHEAD_TILES + PREFETCH_BEHIND_TILES)
+                if (prefetchStart <= prefetchEnd) {
+                    for (i in prefetchStart..prefetchEnd) {
+                        val tile = entries[i] as? GalleryGridEntry.PhotoTile ?: continue
+                        urisToPrefetch.add(tile.photo.contentUri)
+                    }
+                }
+                // Also warm a smaller buffer in the opposite direction for quick reversals
+                val reverseStart: Int
+                val reverseEnd: Int
+                if (scrollingDown) {
+                    reverseStart = (firstVisible - PREFETCH_BEHIND_TILES).coerceAtLeast(0)
+                    reverseEnd = (firstVisible - 1).coerceAtMost(entries.lastIndex)
+                } else {
+                    reverseStart = (lastVisible + 1).coerceAtLeast(0)
+                    reverseEnd = (lastVisible + PREFETCH_BEHIND_TILES).coerceAtMost(entries.lastIndex)
+                }
+                if (reverseStart <= reverseEnd) {
+                    for (i in reverseStart..reverseEnd) {
+                        val tile = entries[i] as? GalleryGridEntry.PhotoTile ?: continue
+                        urisToPrefetch.add(tile.photo.contentUri)
+                    }
+                }
+
+                if (urisToPrefetch.isNotEmpty()) {
+                    prefetchThumbnailsIfMissing(context, imageLoader, urisToPrefetch)
+                }
+            }
+    }
+
+    // Trigger incremental pagination well before reaching the end of loaded photos
     val shouldLoadMore by remember(hasMorePhotos, isLoadingMore, entries.size) {
         derivedStateOf {
             if (!hasMorePhotos || isLoadingMore || entries.isEmpty()) return@derivedStateOf false
             val lastVisible = gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            lastVisible >= entries.size - 24
+            lastVisible >= entries.size - LOAD_MORE_THRESHOLD_ENTRIES
         }
     }
 
@@ -149,6 +202,8 @@ fun DragSelectPhotoGrid(
 
     val edgeZonePx = with(density) { 72.dp.toPx() }
     val maxAutoScrollStepPx = with(density) { 18.dp.toPx() }
+
+    val hasAnySelection = selectedPhotoIds.isNotEmpty()
 
     LazyVerticalGrid(
         columns = GridCells.Fixed(safeColumns),
@@ -170,16 +225,19 @@ fun DragSelectPhotoGrid(
                 var lastAppliedIndex: Int? = null
 
                 fun findPhotoIndexAt(x: Float, y: Float): Int? {
-                    val hitItem = gridState.layoutInfo.visibleItemsInfo.firstOrNull { itemInfo ->
+                    val visible = gridState.layoutInfo.visibleItemsInfo
+                    for (i in visible.indices) {
+                        val itemInfo = visible[i]
                         val left = itemInfo.offset.x.toFloat()
                         val top = itemInfo.offset.y.toFloat()
                         val right = left + itemInfo.size.width
                         val bottom = top + itemInfo.size.height
-                        x in left..right && y in top..bottom
-                    } ?: return null
-
-                    val entry = latestEntries.getOrNull(hitItem.index)
-                    return (entry as? GalleryGridEntry.PhotoTile)?.photoIndex
+                        if (x in left..right && y in top..bottom) {
+                            val entry = latestEntries.getOrNull(itemInfo.index)
+                            return (entry as? GalleryGridEntry.PhotoTile)?.photoIndex
+                        }
+                    }
+                    return null
                 }
 
                 fun updateRangeSelection(currentIndex: Int) {
@@ -189,10 +247,9 @@ fun DragSelectPhotoGrid(
 
                     val start = minOf(anchor, currentIndex).coerceAtLeast(0)
                     val end = maxOf(anchor, currentIndex).coerceAtMost(latestPhotos.lastIndex)
-                    val rangeIds = buildSet(end - start + 1) {
-                        for (idx in start..end) {
-                            add(latestPhotos[idx].id)
-                        }
+                    val rangeIds = HashSet<Long>(end - start + 1)
+                    for (idx in start..end) {
+                        rangeIds.add(latestPhotos[idx].id)
                     }
 
                     val updated = if (targetSelectState) {
@@ -269,36 +326,53 @@ fun DragSelectPhotoGrid(
             },
             contentType = { _, entry ->
                 when (entry) {
-                    is GalleryGridEntry.DateHeader -> "date_header"
-                    is GalleryGridEntry.PhotoTile -> "photo_tile"
+                    is GalleryGridEntry.DateHeader -> CONTENT_TYPE_DATE_HEADER
+                    is GalleryGridEntry.PhotoTile -> CONTENT_TYPE_PHOTO_TILE
                 }
             },
         ) { _, entry ->
             when (entry) {
                 is GalleryGridEntry.DateHeader -> {
-                    val selectedInDay = entry.photoIds.count { it in selectedPhotoIds }
+                    val selectedInDay = if (!hasAnySelection) {
+                        0
+                    } else {
+                        var count = 0
+                        val ids = entry.photoIds
+                        for (i in ids.indices) {
+                            if (ids[i] in selectedPhotoIds) count++
+                        }
+                        count
+                    }
                     DateGroupHeader(
-                        date = entry.date,
+                        title = entry.formattedTitle,
                         totalInDay = entry.photoIds.size,
                         selectedInDay = selectedInDay,
-                        onToggleSelectDay = { onToggleDaySelection(entry.photoIds) },
+                        dayPhotoIds = entry.photoIds,
+                        onToggleDaySelection = onToggleDaySelection,
                     )
                 }
 
                 is GalleryGridEntry.PhotoTile -> {
-                    val isSelected = entry.photo.id in selectedPhotoIds
+                    val photoId = entry.photo.id
+                    val isSelected = hasAnySelection && photoId in selectedPhotoIds
                     PhotoGridCell(
-                        photo = entry.photo,
+                        photoId = photoId,
+                        contentUri = entry.photo.contentUri,
+                        photoIndex = entry.photoIndex,
                         isSelectionMode = isSelectionMode,
                         isSelected = isSelected,
-                        onClick = { onPhotoTap(entry.photoIndex, entry.photo.id) },
+                        onPhotoTap = onPhotoTap,
                     )
                 }
             }
         }
 
         if (isLoadingMore) {
-            item(span = { GridItemSpan(maxLineSpan) }, key = "loading_more_footer") {
+            item(
+                span = { GridItemSpan(maxLineSpan) },
+                key = "loading_more_footer",
+                contentType = "loading_footer",
+            ) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -317,13 +391,15 @@ fun DragSelectPhotoGrid(
 
 @Composable
 private fun DateGroupHeader(
-    date: LocalDate,
+    title: String,
     totalInDay: Int,
     selectedInDay: Int,
-    onToggleSelectDay: () -> Unit,
+    dayPhotoIds: List<Long>,
+    onToggleDaySelection: (List<Long>) -> Unit,
 ) {
     val allSelected = totalInDay > 0 && selectedInDay == totalInDay
     val partiallySelected = selectedInDay > 0 && selectedInDay < totalInDay
+    val colors = MaterialTheme.colorScheme
 
     Row(
         modifier = Modifier
@@ -332,219 +408,137 @@ private fun DateGroupHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = formatGalleryDayHeader(date),
+            text = title,
             style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurface,
+            color = colors.onSurface,
         )
         Spacer(modifier = Modifier.width(8.dp))
         Text(
             text = "$totalInDay 张",
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = colors.onSurfaceVariant,
         )
 
         Spacer(modifier = Modifier.weight(1f))
 
-        // One-tap select/deselect entire day
-        Surface(
-            color = if (allSelected) {
-                MaterialTheme.colorScheme.primaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerLow
-            },
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(
-                width = 1.dp,
-                color = if (allSelected || partiallySelected) {
-                    MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
-                } else {
-                    MaterialTheme.colorScheme.outlineVariant
-                },
-            ),
+        // Lightweight one-tap select/deselect entire day pill (avoids nested Material Surface overhead)
+        val pillBg = if (allSelected) colors.primaryContainer else colors.surfaceContainerLow
+        val pillBorder = if (allSelected || partiallySelected) {
+            colors.primary.copy(alpha = 0.6f)
+        } else {
+            colors.outlineVariant
+        }
+
+        Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .clickable(onClick = onToggleSelectDay),
+                .clip(DayPillShape)
+                .background(pillBg)
+                .border(width = 1.dp, color = pillBorder, shape = DayPillShape)
+                .clickable { onToggleDaySelection(dayPhotoIds) }
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            if (allSelected || partiallySelected) {
                 Box(
                     modifier = Modifier
                         .size(16.dp)
-                        .clip(CircleShape)
-                        .background(
-                            when {
-                                allSelected || partiallySelected -> MaterialTheme.colorScheme.primary
-                                else -> Color.Transparent
-                            },
-                        ),
+                        .background(colors.primary, CircleShape),
                     contentAlignment = Alignment.Center,
                 ) {
-                    when {
-                        allSelected -> Icon(
-                            imageVector = Icons.Rounded.Check,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(12.dp),
-                        )
-
-                        partiallySelected -> Icon(
-                            imageVector = AppIcons.Remove,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(12.dp),
-                        )
-
-                        else -> Surface(
-                            shape = CircleShape,
-                            color = Color.Transparent,
-                            border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.onSurfaceVariant),
-                            modifier = Modifier.size(14.dp),
-                            content = {},
-                        )
-                    }
+                    Icon(
+                        imageVector = if (allSelected) Icons.Rounded.Check else AppIcons.Remove,
+                        contentDescription = null,
+                        tint = colors.onPrimary,
+                        modifier = Modifier.size(12.dp),
+                    )
                 }
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = if (allSelected) "已选当天" else "选当天",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (allSelected) {
-                        MaterialTheme.colorScheme.onPrimaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(14.dp)
+                        .border(1.5.dp, colors.onSurfaceVariant, CircleShape),
                 )
             }
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = if (allSelected) "已选当天" else "选当天",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (allSelected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+            )
         }
     }
 }
 
 @Composable
 private fun PhotoGridCell(
-    photo: PhotoItem,
+    photoId: Long,
+    contentUri: String,
+    photoIndex: Int,
     isSelectionMode: Boolean,
     isSelected: Boolean,
-    onClick: () -> Unit,
+    onPhotoTap: (photoIndex: Int, photoId: Long) -> Unit,
 ) {
-    val scale by animateFloatAsState(
-        targetValue = if (isSelected) 0.87f else 1f,
-        label = "tile_scale",
-    )
-    val cornerRadius by animateDpAsState(
-        targetValue = if (isSelected) 10.dp else 2.dp,
-        label = "tile_corner",
-    )
+    val context = LocalContext.current
+    val request = remember(contentUri) {
+        buildThumbnailImageRequest(context, contentUri)
+    }
+
+    val tileBackground = if (isSelected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    }
 
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .background(
-                if (isSelected) {
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainerHigh
-                },
-            )
-            .clickable(onClick = onClick),
+            .background(tileBackground)
+            .clickable { onPhotoTap(photoIndex, photoId) },
     ) {
-        AsyncImage(
-            model = ImageRequest.Builder(LocalContext.current)
-                .data(photo.contentUri)
-                .size(280)
-                .crossfade(false)
-                .build(),
-            contentDescription = photo.displayName,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier
+        // Zero clip / graphicsLayer / animation overhead during normal scrolling;
+        // inset + rounded clip applied exclusively when a tile is selected.
+        val imageModifier = if (isSelected) {
+            Modifier
                 .fillMaxSize()
-                .graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                }
-                .clip(RoundedCornerShape(cornerRadius)),
+                .padding(5.dp)
+                .clip(SelectedTileShape)
+        } else {
+            Modifier.fillMaxSize()
+        }
+
+        AsyncImage(
+            model = request,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = imageModifier,
         )
 
-        // Subtle selection badge only when in selection mode or selected
+        // Selection badge composed strictly when in selection mode or selected
         if (isSelectionMode || isSelected) {
+            val badgeBg = if (isSelected) MaterialTheme.colorScheme.primary else UnselectedBadgeScrim
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
                     .size(22.dp)
-                    .clip(CircleShape)
-                    .background(
-                        if (isSelected) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            Color.Black.copy(alpha = 0.35f)
-                        },
-                    ),
+                    .background(badgeBg, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 if (isSelected) {
                     Icon(
                         imageVector = Icons.Rounded.Check,
-                        contentDescription = "已选中",
+                        contentDescription = null,
                         tint = MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier.size(14.dp),
                     )
                 } else {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.Transparent,
-                        border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.9f)),
-                        modifier = Modifier.size(18.dp),
-                        content = {},
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .border(1.5.dp, UnselectedBadgeBorder, CircleShape),
                     )
                 }
             }
-        }
-    }
-}
-
-private fun buildGridEntries(
-    photos: List<PhotoItem>,
-    browseMode: BrowseMode,
-): List<GalleryGridEntry> {
-    if (photos.isEmpty()) return emptyList()
-
-    if (browseMode == BrowseMode.RECENT) {
-        return photos.mapIndexed { idx, photo ->
-            GalleryGridEntry.PhotoTile(photo = photo, photoIndex = idx)
-        }
-    }
-
-    // Group contiguous / matching local calendar days cleanly while preserving original photoIndex
-    val grouped = LinkedHashMap<LocalDate, MutableList<Pair<Int, PhotoItem>>>()
-    photos.forEachIndexed { idx, photo ->
-        val day = photo.galleryDisplayDate()
-        grouped.getOrPut(day) { mutableListOf() }.add(idx to photo)
-    }
-
-    val entries = ArrayList<GalleryGridEntry>(photos.size + grouped.size)
-    for ((date, dayItems) in grouped) {
-        entries.add(
-            GalleryGridEntry.DateHeader(
-                date = date,
-                photoIds = dayItems.map { it.second.id },
-            ),
-        )
-        for ((idx, photo) in dayItems) {
-            entries.add(GalleryGridEntry.PhotoTile(photo = photo, photoIndex = idx))
-        }
-    }
-    return entries
-}
-
-private fun formatGalleryDayHeader(date: LocalDate): String {
-    val today = LocalDate.now()
-    return when (date) {
-        today -> "今天 · ${date.format(DateTimeFormatter.ofPattern("M月d日", Locale.CHINA))}"
-        today.minusDays(1) -> "昨天 · ${date.format(DateTimeFormatter.ofPattern("M月d日", Locale.CHINA))}"
-        else -> {
-            val pattern = if (date.year == today.year) "M月d日 EEEE" else "yyyy年M月d日"
-            date.format(DateTimeFormatter.ofPattern(pattern, Locale.CHINA))
         }
     }
 }

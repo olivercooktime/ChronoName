@@ -37,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,7 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
-import coil.request.ImageRequest
+import com.chrononame.app.data.media.buildThumbnailImageRequest
 import com.chrononame.app.domain.model.RenamePlanItem
 import com.chrononame.app.domain.model.RenamePlanStatus
 import com.chrononame.app.domain.model.SaveMode
@@ -277,6 +278,7 @@ fun RenamePreviewScreen(
                     items(
                         items = state.renamePlan,
                         key = { it.photo.id },
+                        contentType = { "preview_item" },
                     ) { item ->
                         RenamePreviewItemCard(item = item)
                     }
@@ -290,6 +292,10 @@ fun RenamePreviewScreen(
 private fun RenamePreviewItemCard(item: RenamePlanItem) {
     val semanticColors = LocalSemanticColors.current
     val isSkipped = item.status is RenamePlanStatus.Skipped
+    val context = LocalContext.current
+    val thumbnailRequest = remember(item.photo.contentUri) {
+        buildThumbnailImageRequest(context, item.photo.contentUri)
+    }
 
     Surface(
         color = if (isSkipped) {
@@ -308,11 +314,7 @@ private fun RenamePreviewItemCard(item: RenamePlanItem) {
             verticalAlignment = Alignment.Top,
         ) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(item.photo.contentUri)
-                    .size(168)
-                    .crossfade(false)
-                    .build(),
+                model = thumbnailRequest,
                 contentDescription = item.originalName,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier

@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,7 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
-import coil.request.ImageRequest
+import com.chrononame.app.data.media.buildThumbnailImageRequest
 import com.chrononame.app.domain.model.ExecutionOutcome
 import com.chrononame.app.domain.model.RenameExecutionReport
 import com.chrononame.app.domain.model.RenameResultItem
@@ -57,9 +58,13 @@ fun RenameResultScreen(
     val semanticColors = LocalSemanticColors.current
 
     // Strictly prioritized order: FAILED first, SKIPPED second, SUCCEEDED last.
-    val failedItems = report.orderedItems.filter { it.outcome == ExecutionOutcome.FAILED }
-    val skippedItems = report.orderedItems.filter { it.outcome == ExecutionOutcome.SKIPPED }
-    val succeededItems = report.orderedItems.filter { it.outcome == ExecutionOutcome.SUCCEEDED }
+    val (failedItems, skippedItems, succeededItems) = remember(report) {
+        Triple(
+            report.orderedItems.filter { it.outcome == ExecutionOutcome.FAILED },
+            report.orderedItems.filter { it.outcome == ExecutionOutcome.SKIPPED },
+            report.orderedItems.filter { it.outcome == ExecutionOutcome.SUCCEEDED },
+        )
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -291,6 +296,11 @@ private fun ResultItemCard(item: RenameResultItem) {
         ExecutionOutcome.SUCCEEDED -> semanticColors.success
     }
 
+    val context = LocalContext.current
+    val thumbnailRequest = remember(item.photo.contentUri) {
+        buildThumbnailImageRequest(context, item.photo.contentUri)
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
         shape = RoundedCornerShape(14.dp),
@@ -304,11 +314,7 @@ private fun ResultItemCard(item: RenameResultItem) {
             verticalAlignment = Alignment.Top,
         ) {
             AsyncImage(
-                model = ImageRequest.Builder(LocalContext.current)
-                    .data(item.photo.contentUri)
-                    .size(160)
-                    .crossfade(false)
-                    .build(),
+                model = thumbnailRequest,
                 contentDescription = item.originalName,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier

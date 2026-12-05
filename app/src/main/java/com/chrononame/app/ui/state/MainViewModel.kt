@@ -12,12 +12,15 @@ import com.chrononame.app.domain.model.PhotoItem
 import com.chrononame.app.domain.model.SaveMode
 import com.chrononame.app.domain.usecase.BuildRenamePlanUseCase
 import com.chrononame.app.domain.usecase.ExecuteRenameUseCase
+import android.os.SystemClock
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainViewModel(
     private val photoRepository: PhotoRepository,
@@ -27,19 +30,22 @@ class MainViewModel(
 ) : ViewModel() {
 
     companion object {
-        private const val FIRST_PAGE_SIZE = 75
-        private const val NEXT_PAGE_SIZE = 100
+        private const val FIRST_PAGE_SIZE = 150
+        private const val NEXT_PAGE_SIZE = 300
+        private const val ALBUM_REFRESH_COOLDOWN_MS = 30_000L
     }
 
     private val _uiState = MutableStateFlow(MainUiState())
     val uiState: StateFlow<MainUiState> = _uiState.asStateFlow()
 
     private var photoLoadJob: Job? = null
+    private var loadMoreJob: Job? = null
     private var albumLoadJob: Job? = null
     private var planBuildJob: Job? = null
     private var executeJob: Job? = null
     private var lastLoadedBrowseMode: BrowseMode? = null
     private var hasInitializedPreferences = false
+    private var lastAlbumsLoadedAtMs = 0L
 
     init {
         viewModelScope.launch {
@@ -47,7 +53,7 @@ class MainViewModel(
                 val previousBrowseMode = lastLoadedBrowseMode
                 _uiState.update { it.copy(preferences = prefs) }
 
-                val shouldReloadForBrowseModeChange = hasInitializedPreferences &&
+                val shouldRebuildForBrowseModeChange = hasInitializedPreferences &&
                     previousBrowseMode != null &&
                     previousBrowseMode != prefs.browseMode &&
                     hasMediaAccess(_uiState.value.permissionLevel)
@@ -55,8 +61,22 @@ class MainViewModel(
                 hasInitializedPreferences = true
                 lastLoadedBrowseMode = prefs.browseMode
 
-                if (shouldReloadForBrowseModeChange) {
-                    reloadCurrentAlbumPhotos()
+                if (shouldRebuildForBrowseModeChange) {
+                    val currentPhotos = _uiState.value.photos
+                    if (currentPhotos.isNotEmpty()) {
+                        val rebuiltEntries = withContext(Dispatchers.Default) {
+                            buildGalleryGridEntries(currentPhotos, prefs.browseMode)
+                        }
+                        _uiState.update { current ->
+                            if (current.preferences.browseMode == prefs.browseMode && current.photos === currentPhotos) {
+                                current.copy(gridEntries = rebuiltEntries)
+                            } else {
+                                current
+                            }
+                        }
+                    } else {
+                        reloadCurrentAlbumPhotos()
+                    }
                 }
             }
         }
@@ -64,16 +84,17 @@ class MainViewModel(
 
     fun onPermissionStatusChanged(level: MediaPermissionLevel) {
         val previous = _uiState.value.permissionLevel
+        if (previous == level && level != MediaPermissionLevel.PARTIAL) return
         _uiState.update { it.copy(permissionLevel = level) }
 
         if (hasMediaAccess(level)) {
             if (!hasMediaAccess(previous) || _uiState.value.photos.isEmpty()) {
                 reloadCurrentAlbumPhotos()
-                refreshAlbums()
+                refreshAlbums(force = true)
             } else if (level == MediaPermissionLevel.PARTIAL && previous == MediaPermissionLevel.PARTIAL) {
                 // User may have updated selected photos in Android 14 partial picker
                 reloadCurrentAlbumPhotos()
-                refreshAlbums()
+                refreshAlbums(force = true)
             }
         }
     }
@@ -83,6 +104,7 @@ class MainViewModel(
         if (!hasMediaAccess(state.permissionLevel)) return
 
         photoLoadJob?.cancel()
+        loadMoreJob?.cancel()
         val bucketId = state.currentAlbum.bucketId
         val browseMode = state.preferences.browseMode
         lastLoadedBrowseMode = browseMode
@@ -105,12 +127,21 @@ class MainViewModel(
                 )
             }.getOrDefault(emptyList())
 
+            val entries = withContext(Dispatchers.Default) {
+                buildGalleryGridEntries(firstPage, browseMode)
+            }
+
             _uiState.update { current ->
                 // Prune selection IDs that are no longer in the active album after reload
-                val validIds = firstPage.mapTo(HashSet(firstPage.size)) { it.id }
-                val retainedSelection = current.selectedPhotoIds.intersect(validIds)
+                val retainedSelection = if (current.selectedPhotoIds.isEmpty()) {
+                    emptySet()
+                } else {
+                    val validIds = firstPage.mapTo(HashSet(firstPage.size)) { it.id }
+                    current.selectedPhotoIds.intersect(validIds)
+                }
                 current.copy(
                     photos = firstPage,
+                    gridEntries = entries,
                     isInitialLoading = false,
                     hasMorePhotos = firstPage.size >= FIRST_PAGE_SIZE,
                     selectedPhotoIds = retainedSelection,
@@ -131,11 +162,12 @@ class MainViewModel(
             return
         }
 
-        val currentOffset = state.photos.size
+        val currentPhotos = state.photos
+        val currentOffset = currentPhotos.size
         val bucketId = state.currentAlbum.bucketId
         val browseMode = state.preferences.browseMode
 
-        viewModelScope.launch {
+        loadMoreJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingMore = true) }
 
             val nextPage = runCatching {
@@ -147,15 +179,24 @@ class MainViewModel(
                 )
             }.getOrDefault(emptyList())
 
+            val (mergedPhotos, mergedEntries) = withContext(Dispatchers.Default) {
+                val existingIds = currentPhotos.mapTo(HashSet(currentPhotos.size)) { it.id }
+                val uniqueNext = nextPage.filter { it.id !in existingIds }
+                val combined = ArrayList<PhotoItem>(currentPhotos.size + uniqueNext.size).apply {
+                    addAll(currentPhotos)
+                    addAll(uniqueNext)
+                }
+                combined to buildGalleryGridEntries(combined, browseMode)
+            }
+
             _uiState.update { current ->
                 // Guard against race if user switched album/mode while page was loading
                 if (current.currentAlbum.bucketId != bucketId || current.preferences.browseMode != browseMode) {
                     return@update current.copy(isLoadingMore = false)
                 }
-                val existingIds = current.photos.mapTo(HashSet(current.photos.size)) { it.id }
-                val uniqueNext = nextPage.filter { it.id !in existingIds }
                 current.copy(
-                    photos = current.photos + uniqueNext,
+                    photos = mergedPhotos,
+                    gridEntries = mergedEntries,
                     isLoadingMore = false,
                     hasMorePhotos = nextPage.size >= NEXT_PAGE_SIZE,
                 )
@@ -163,21 +204,39 @@ class MainViewModel(
         }
     }
 
-    fun refreshAlbums() {
-        if (!hasMediaAccess(_uiState.value.permissionLevel)) return
+    fun refreshAlbums(force: Boolean = false) {
+        val currentState = _uiState.value
+        if (!hasMediaAccess(currentState.permissionLevel)) return
+
+        val now = SystemClock.elapsedRealtime()
+        if (!force && currentState.albums.isNotEmpty() && (now - lastAlbumsLoadedAtMs) < ALBUM_REFRESH_COOLDOWN_MS) {
+            return
+        }
+
         albumLoadJob?.cancel()
         albumLoadJob = viewModelScope.launch {
-            _uiState.update { it.copy(isAlbumsLoading = true) }
+            if (currentState.albums.isEmpty()) {
+                _uiState.update { it.copy(isAlbumsLoading = true) }
+            }
             val loadedAlbums = runCatching { photoRepository.loadAlbums() }.getOrDefault(emptyList())
+            lastAlbumsLoadedAtMs = SystemClock.elapsedRealtime()
+
             _uiState.update { current ->
                 val updatedCurrent = loadedAlbums.firstOrNull { it.bucketId == current.currentAlbum.bucketId }
                     ?: loadedAlbums.firstOrNull()
                     ?: current.currentAlbum
-                current.copy(
-                    albums = loadedAlbums,
-                    currentAlbum = updatedCurrent,
-                    isAlbumsLoading = false,
-                )
+                if (loadedAlbums == current.albums &&
+                    updatedCurrent == current.currentAlbum &&
+                    !current.isAlbumsLoading
+                ) {
+                    current
+                } else {
+                    current.copy(
+                        albums = loadedAlbums,
+                        currentAlbum = updatedCurrent,
+                        isAlbumsLoading = false,
+                    )
+                }
             }
         }
     }
@@ -188,6 +247,7 @@ class MainViewModel(
             it.copy(
                 currentAlbum = album,
                 photos = emptyList(),
+                gridEntries = emptyList(),
                 isSelectionMode = false,
                 selectedPhotoIds = emptySet(),
             )
@@ -421,7 +481,7 @@ class MainViewModel(
             )
         }
         reloadCurrentAlbumPhotos()
-        refreshAlbums()
+        refreshAlbums(force = true)
     }
 
     // --- Settings updates ---

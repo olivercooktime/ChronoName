@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
@@ -42,6 +44,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,11 +75,19 @@ fun GalleryScreen(
     onClearSelection: () -> Unit,
     onLoadMore: () -> Unit,
     onPreviewRename: () -> Unit,
+    gridState: LazyGridState = rememberLazyGridState(),
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val hasMediaAccess = state.permissionLevel == MediaPermissionLevel.FULL ||
         state.permissionLevel == MediaPermissionLevel.PARTIAL
+
+    val handleSelectAlbum: (AlbumItem) -> Unit = remember(onSelectAlbum, scope, drawerState) {
+        { album ->
+            onSelectAlbum(album)
+            scope.launch { drawerState.close() }
+        }
+    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -84,12 +95,9 @@ fun GalleryScreen(
         drawerContent = {
             AlbumDrawerContent(
                 albums = state.albums,
-                currentAlbum = state.currentAlbum,
+                currentAlbumBucketId = state.currentAlbum.bucketId,
                 isLoading = state.isAlbumsLoading,
-                onSelectAlbum = { album ->
-                    onSelectAlbum(album)
-                    scope.launch { drawerState.close() }
-                },
+                onSelectAlbum = handleSelectAlbum,
             )
         },
     ) {
@@ -224,7 +232,7 @@ fun GalleryScreen(
                                     else -> {
                                         DragSelectPhotoGrid(
                                             photos = state.photos,
-                                            browseMode = state.preferences.browseMode,
+                                            entries = state.gridEntries,
                                             columns = state.preferences.safeGridColumns,
                                             isSelectionMode = state.isSelectionMode,
                                             selectedPhotoIds = state.selectedPhotoIds,
@@ -235,6 +243,7 @@ fun GalleryScreen(
                                             onApplyDragSelection = onApplyDragSelection,
                                             onToggleDaySelection = onToggleDaySelection,
                                             onLoadMore = onLoadMore,
+                                            gridState = gridState,
                                         )
                                     }
                                 }

@@ -1,5 +1,6 @@
 package com.chrononame.app.domain.model
 
+import androidx.compose.runtime.Immutable
 import java.time.LocalDateTime
 
 enum class SkipReason(val shortLabel: String, val explanation: String) {
@@ -29,11 +30,13 @@ enum class SkipReason(val shortLabel: String, val explanation: String) {
     ),
 }
 
+@Immutable
 sealed interface RenamePlanStatus {
     data object Ready : RenamePlanStatus
     data class Skipped(val reason: SkipReason, val detail: String = reason.explanation) : RenamePlanStatus
 }
 
+@Immutable
 data class RenamePlanItem(
     val photo: PhotoItem,
     val originalName: String,
@@ -56,6 +59,7 @@ enum class ExecutionOutcome(val sortPriority: Int) {
     SUCCEEDED(2),
 }
 
+@Immutable
 data class RenameResultItem(
     val photo: PhotoItem,
     val originalName: String,
@@ -65,6 +69,7 @@ data class RenameResultItem(
     val detailMessage: String,
 )
 
+@Immutable
 data class RenameExecutionReport(
     val saveMode: SaveMode,
     val items: List<RenameResultItem>,

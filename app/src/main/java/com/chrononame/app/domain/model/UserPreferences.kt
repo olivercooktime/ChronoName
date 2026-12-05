@@ -1,5 +1,7 @@
 package com.chrononame.app.domain.model
 
+import androidx.compose.runtime.Immutable
+
 enum class BrowseMode {
     /** Continuous grid of most recent photos, loaded incrementally. */
     RECENT,
@@ -16,6 +18,7 @@ enum class SaveMode {
     SAVE_COPY,
 }
 
+@Immutable
 data class DateFormatPreset(
     val id: String,
     val label: String,
@@ -59,12 +62,14 @@ object NamingDefaults {
     )
 }
 
+@Immutable
 data class NamingConfig(
     val datePattern: String = NamingDefaults.DEFAULT_DATE_PATTERN,
     val prefix: String = NamingDefaults.DEFAULT_PREFIX,
     val suffix: String = NamingDefaults.DEFAULT_SUFFIX,
 )
 
+@Immutable
 data class UserPreferences(
     val naming: NamingConfig = NamingConfig(),
     val browseMode: BrowseMode = BrowseMode.RECENT,

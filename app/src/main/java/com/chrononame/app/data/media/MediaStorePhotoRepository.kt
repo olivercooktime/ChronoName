@@ -2,10 +2,8 @@ package com.chrononame.app.data.media
 
 import android.app.RecoverableSecurityException
 import android.content.ContentResolver
-import android.content.ContentUris
 import android.content.ContentValues
 import android.database.Cursor
-import android.database.sqlite.SQLiteException
 import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
@@ -17,6 +15,8 @@ import com.chrononame.app.domain.model.PhotoItem
 import com.chrononame.app.domain.model.SkipReason
 import com.chrononame.app.domain.naming.FilenameGenerator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.InputStream
 import java.util.Locale
@@ -28,6 +28,9 @@ class MediaStorePhotoRepository(
 ) : PhotoRepository {
 
     companion object {
+        private val EXTERNAL_IMAGES_URI_PREFIX =
+            "${MediaStore.Images.Media.EXTERNAL_CONTENT_URI}/"
+
         private val PHOTO_PROJECTION = arrayOf(
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.DISPLAY_NAME,
@@ -46,24 +49,27 @@ class MediaStorePhotoRepository(
             MediaStore.Images.Media._ID,
             MediaStore.Images.Media.BUCKET_ID,
             MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-        )
-
-        /**
-         * Sort strictly by capture time (DATE_TAKEN, in ms) descending, falling back to
-         * DATE_ADDED * 1000 (converted from seconds to ms) only when DATE_TAKEN is NULL or 0,
-         * with _ID DESC as a deterministic tiebreaker.
-         */
-        private const val CAPTURE_TIME_SORT_SQL =
-            "COALESCE(NULLIF(${MediaStore.Images.Media.DATE_TAKEN}, 0), " +
-                "${MediaStore.Images.Media.DATE_ADDED} * 1000) DESC, " +
-                "${MediaStore.Images.Media._ID} DESC"
-
-        private val FALLBACK_SORT_COLUMNS = arrayOf(
-            MediaStore.Images.Media.DATE_TAKEN,
             MediaStore.Images.Media.DATE_ADDED,
-            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DATE_TAKEN,
         )
+
+        private const val BASE_IMAGE_SELECTION =
+            "${MediaStore.Images.Media.IS_PENDING} = 0 AND " +
+                "${MediaStore.Images.Media.IS_TRASHED} = 0 AND " +
+                "${MediaStore.Images.Media.SIZE} > 0"
+
+        private const val ALL_PHOTOS_CACHE_KEY = "__ALL_PHOTOS__"
     }
+
+    private data class BucketPhotoCache(
+        val bucketKey: String,
+        val photos: List<PhotoItem>,
+    )
+
+    private val cacheMutex = kotlinx.coroutines.sync.Mutex()
+
+    @Volatile
+    private var bucketPhotoCache: BucketPhotoCache? = null
 
     override suspend fun loadPhotosPage(
         bucketId: String?,
@@ -71,29 +77,48 @@ class MediaStorePhotoRepository(
         offset: Int,
         limit: Int,
     ): List<PhotoItem> = withContext(Dispatchers.IO) {
-        val selectionParts = mutableListOf(
-            "${MediaStore.Images.Media.IS_PENDING} = 0",
-            "${MediaStore.Images.Media.IS_TRASHED} = 0",
-            "${MediaStore.Images.Media.SIZE} > 0",
-        )
-        val selectionArgs = mutableListOf<String>()
+        if (limit <= 0) return@withContext emptyList()
+        val cacheKey = bucketId?.takeIf { it.isNotBlank() } ?: ALL_PHOTOS_CACHE_KEY
 
-        if (!bucketId.isNullOrBlank()) {
-            selectionParts.add("${MediaStore.Images.Media.BUCKET_ID} = ?")
-            selectionArgs.add(bucketId)
+        // Fast path for pagination pages: serve directly from in-memory sorted snapshot
+        // without re-running expensive MediaStore SQLite OFFSET scans during scrolling.
+        val snapshot = if (offset > 0) {
+            val existing = bucketPhotoCache
+            if (existing != null && existing.bucketKey == cacheKey) {
+                existing.photos
+            } else {
+                loadAndCacheBucketSnapshot(bucketId, cacheKey)
+            }
+        } else {
+            loadAndCacheBucketSnapshot(bucketId, cacheKey)
         }
 
-        val selection = selectionParts.joinToString(" AND ")
-        val argsArray = selectionArgs.toTypedArray()
+        if (offset >= snapshot.size) return@withContext emptyList()
+        val endExclusive = (offset + limit).coerceAtMost(snapshot.size)
+        ArrayList(snapshot.subList(offset, endExclusive))
+    }
 
-        val items = ArrayList<PhotoItem>(limit)
-        queryWithCaptureTimeSort(
+    private suspend fun loadAndCacheBucketSnapshot(
+        bucketId: String?,
+        cacheKey: String,
+    ): List<PhotoItem> = cacheMutex.withLock {
+        val selection: String
+        val selectionArgs: Array<String>?
+        if (!bucketId.isNullOrBlank()) {
+            selection = "$BASE_IMAGE_SELECTION AND ${MediaStore.Images.Media.BUCKET_ID} = ?"
+            selectionArgs = arrayOf(bucketId)
+        } else {
+            selection = BASE_IMAGE_SELECTION
+            selectionArgs = null
+        }
+
+        val items = ArrayList<PhotoItem>(256)
+        queryUnsorted(
             projection = PHOTO_PROJECTION,
             selection = selection,
-            selectionArgs = argsArray,
-            limit = limit,
-            offset = offset,
+            selectionArgs = selectionArgs,
         )?.use { cursor ->
+            items.ensureCapacity(cursor.count.coerceAtLeast(16))
             val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val nameIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
             val relPathIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.RELATIVE_PATH)
@@ -108,7 +133,6 @@ class MediaStorePhotoRepository(
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idIdx)
-                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
                 val displayName = cursor.getString(nameIdx) ?: "image_$id"
                 val relativePath = cursor.getString(relPathIdx) ?: ""
                 val itemBucketId = cursor.getString(bucketIdIdx) ?: ""
@@ -123,7 +147,7 @@ class MediaStorePhotoRepository(
                 items.add(
                     PhotoItem(
                         id = id,
-                        contentUri = uri.toString(),
+                        contentUri = EXTERNAL_IMAGES_URI_PREFIX + id,
                         displayName = displayName,
                         relativePath = relativePath,
                         bucketId = itemBucketId,
@@ -138,56 +162,77 @@ class MediaStorePhotoRepository(
                 )
             }
         }
+
+        // Exact same ordering as COALESCE(NULLIF(DATE_TAKEN, 0), DATE_ADDED * 1000) DESC, _ID DESC
+        // performed in-memory in ~3ms without forcing SQLite temp B-tree filesorts on every page.
+        items.sortWith { a, b ->
+            val timeA = a.mediaStoreDateTakenMillis ?: (a.dateAddedSeconds * 1000L)
+            val timeB = b.mediaStoreDateTakenMillis ?: (b.dateAddedSeconds * 1000L)
+            val cmp = timeB.compareTo(timeA)
+            if (cmp != 0) cmp else b.id.compareTo(a.id)
+        }
+
+        bucketPhotoCache = BucketPhotoCache(bucketKey = cacheKey, photos = items)
         items
     }
 
     override suspend fun loadAlbums(): List<AlbumItem> = withContext(Dispatchers.IO) {
-        val selection =
-            "${MediaStore.Images.Media.IS_PENDING} = 0 AND ${MediaStore.Images.Media.IS_TRASHED} = 0 AND ${MediaStore.Images.Media.SIZE} > 0"
-
         data class BucketAccumulator(
             val bucketId: String,
             val name: String,
-            val coverUri: String,
+            var coverId: Long,
+            var latestTime: Long,
             var count: Int,
         )
 
-        val buckets = LinkedHashMap<String, BucketAccumulator>()
+        val buckets = HashMap<String, BucketAccumulator>(32)
         var totalCount = 0
-        var latestCoverUri: String? = null
+        var latestAllCoverId = -1L
+        var latestAllTime = Long.MIN_VALUE
 
-        queryWithCaptureTimeSort(
+        // Single unsorted scan: zero SQLite filesort, zero per-row Uri allocations.
+        queryUnsorted(
             projection = ALBUM_PROJECTION,
-            selection = selection,
+            selection = BASE_IMAGE_SELECTION,
             selectionArgs = null,
-            limit = null,
-            offset = null,
         )?.use { cursor ->
             val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val bucketIdIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID)
             val bucketNameIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            val dateAddedIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
+            val dateTakenIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_TAKEN)
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idIdx)
-                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id).toString()
                 val bucketId = cursor.getString(bucketIdIdx) ?: "unknown"
-                val bucketName = cursor.getString(bucketNameIdx)?.takeIf { it.isNotBlank() } ?: "其他照片"
+                val dateAdded = cursor.getLong(dateAddedIdx)
+                val dateTaken = if (cursor.isNull(dateTakenIdx)) 0L else cursor.getLong(dateTakenIdx)
+                val effectiveTime = if (dateTaken > 0L) dateTaken else dateAdded * 1000L
 
                 totalCount++
-                if (latestCoverUri == null) {
-                    latestCoverUri = uri
+                if (effectiveTime > latestAllTime || (effectiveTime == latestAllTime && id > latestAllCoverId)) {
+                    latestAllTime = effectiveTime
+                    latestAllCoverId = id
                 }
 
                 val existing = buckets[bucketId]
                 if (existing == null) {
+                    val bucketName = cursor.getString(bucketNameIdx)?.takeIf { it.isNotBlank() } ?: "其他照片"
                     buckets[bucketId] = BucketAccumulator(
                         bucketId = bucketId,
                         name = bucketName,
-                        coverUri = uri,
+                        coverId = id,
+                        latestTime = effectiveTime,
                         count = 1,
                     )
                 } else {
                     existing.count++
+                    if (effectiveTime > existing.latestTime ||
+                        (effectiveTime == existing.latestTime && id > existing.coverId)
+                    ) {
+                        existing.latestTime = effectiveTime
+                        existing.coverId = id
+                    }
                 }
             }
         }
@@ -198,7 +243,7 @@ class MediaStorePhotoRepository(
                 AlbumItem(
                     bucketId = it.bucketId,
                     name = it.name,
-                    coverUri = it.coverUri,
+                    coverUri = EXTERNAL_IMAGES_URI_PREFIX + it.coverId,
                     photoCount = it.count,
                 )
             }
@@ -208,7 +253,7 @@ class MediaStorePhotoRepository(
                 AlbumItem(
                     bucketId = null,
                     name = allPhotosTitle,
-                    coverUri = latestCoverUri,
+                    coverUri = if (latestAllCoverId >= 0L) EXTERNAL_IMAGES_URI_PREFIX + latestAllCoverId else null,
                     photoCount = totalCount,
                 ),
             )
@@ -288,6 +333,7 @@ class MediaStorePhotoRepository(
                 )
             }
 
+            bucketPhotoCache = null
             SingleFileOperationResult.Succeeded(actualName ?: targetFileName)
         } catch (_: RecoverableSecurityException) {
             SingleFileOperationResult.Failed("未获得系统修改该文件的授权")
@@ -351,6 +397,7 @@ class MediaStorePhotoRepository(
             }
             contentResolver.update(newUri, commitValues, null, null)
 
+            bucketPhotoCache = null
             val finalName = queryCurrentDisplayName(newUri) ?: targetFileName
             SingleFileOperationResult.Succeeded(finalName)
         } catch (_: SecurityException) {
@@ -406,61 +453,21 @@ class MediaStorePhotoRepository(
         }
     }
 
-    private fun queryWithCaptureTimeSort(
+    private fun queryUnsorted(
         projection: Array<String>,
         selection: String,
         selectionArgs: Array<String>?,
-        limit: Int?,
-        offset: Int?,
     ): Cursor? {
-        val primaryArgs = Bundle().apply {
+        val queryArgs = Bundle().apply {
             putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
             if (!selectionArgs.isNullOrEmpty()) {
                 putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
             }
-            putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, CAPTURE_TIME_SORT_SQL)
-            if (limit != null) putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
-            if (offset != null) putInt(ContentResolver.QUERY_ARG_OFFSET, offset)
-        }
-
-        return try {
-            contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                projection,
-                primaryArgs,
-                null,
-            )
-        } catch (_: IllegalArgumentException) {
-            queryWithFallbackSortColumns(projection, selection, selectionArgs, limit, offset)
-        } catch (_: SQLiteException) {
-            queryWithFallbackSortColumns(projection, selection, selectionArgs, limit, offset)
-        }
-    }
-
-    private fun queryWithFallbackSortColumns(
-        projection: Array<String>,
-        selection: String,
-        selectionArgs: Array<String>?,
-        limit: Int?,
-        offset: Int?,
-    ): Cursor? {
-        val fallbackArgs = Bundle().apply {
-            putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
-            if (!selectionArgs.isNullOrEmpty()) {
-                putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
-            }
-            putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, FALLBACK_SORT_COLUMNS)
-            putInt(
-                ContentResolver.QUERY_ARG_SORT_DIRECTION,
-                ContentResolver.QUERY_SORT_DIRECTION_DESCENDING,
-            )
-            if (limit != null) putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
-            if (offset != null) putInt(ContentResolver.QUERY_ARG_OFFSET, offset)
         }
         return contentResolver.query(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             projection,
-            fallbackArgs,
+            queryArgs,
             null,
         )
     }

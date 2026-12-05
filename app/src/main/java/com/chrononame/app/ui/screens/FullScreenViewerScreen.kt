@@ -52,11 +52,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.chrononame.app.domain.model.OriginalTimeResult
 import com.chrononame.app.domain.model.PhotoItem
 import com.chrononame.app.ui.theme.FilenameTextStyle
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+
+private val VIEWER_TIME_FORMATTER: DateTimeFormatter =
+    DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US)
+private const val VIEWER_MAX_DECODE_PX = 2400
 
 @Composable
 fun FullScreenViewerScreen(
@@ -99,9 +104,21 @@ fun FullScreenViewerScreen(
         HorizontalPager(
             state = pagerState,
             beyondViewportPageCount = 1,
+            key = { page -> photos[page].id },
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             val photo = photos[page]
+            val context = LocalContext.current
+            val imageRequest = remember(photo.contentUri) {
+                ImageRequest.Builder(context)
+                    .data(photo.contentUri)
+                    .size(VIEWER_MAX_DECODE_PX)
+                    .precision(Precision.INEXACT)
+                    .allowHardware(true)
+                    .allowRgb565(true)
+                    .crossfade(false)
+                    .build()
+            }
             var scale by remember(photo.id) { mutableFloatStateOf(1f) }
 
             Box(
@@ -118,10 +135,7 @@ fun FullScreenViewerScreen(
                 contentAlignment = Alignment.Center,
             ) {
                 AsyncImage(
-                    model = ImageRequest.Builder(LocalContext.current)
-                        .data(photo.contentUri)
-                        .crossfade(false)
-                        .build(),
+                    model = imageRequest,
                     contentDescription = photo.displayName,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier
@@ -257,9 +271,9 @@ fun FullScreenViewerScreen(
                         }
 
                         is OriginalTimeResult.Found -> {
-                            val formatted = timeResult.capturedAt.format(
-                                DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US),
-                            )
+                            val formatted = remember(timeResult.capturedAt) {
+                                timeResult.capturedAt.format(VIEWER_TIME_FORMATTER)
+                            }
                             Icon(
                                 imageVector = AppIcons.Schedule,
                                 contentDescription = null,

@@ -1,5 +1,6 @@
 package com.chrononame.app.domain.model
 
+import androidx.compose.runtime.Immutable
 import java.time.LocalDateTime
 
 enum class OriginalTimeSource(val displayLabel: String) {
@@ -8,6 +9,7 @@ enum class OriginalTimeSource(val displayLabel: String) {
     XMP_DATETIME_ORIGINAL("XMP 原始拍摄时间"),
 }
 
+@Immutable
 sealed interface OriginalTimeResult {
     data class Found(
         val capturedAt: LocalDateTime,

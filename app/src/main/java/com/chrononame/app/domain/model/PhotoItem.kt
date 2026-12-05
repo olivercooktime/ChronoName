@@ -1,5 +1,6 @@
 package com.chrononame.app.domain.model
 
+import androidx.compose.runtime.Immutable
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -11,6 +12,7 @@ import java.time.ZoneId
  * (EXIF DateTimeOriginal / DateTimeDigitized / XMP DateTimeOriginal) and never falls back to
  * file modification time.
  */
+@Immutable
 data class PhotoItem(
     val id: Long,
     val contentUri: String,
