@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Viewfinder corner brackets -->
+    <path
+        android:strokeColor="#F4F1EC"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M31,42 L31,34 Q31,31 34,31 L42,31" />
+    <path
+        android:strokeColor="#F4F1EC"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M66,31 L74,31 Q77,31 77,34 L77,42" />
+    <path
+        android:strokeColor="#F4F1EC"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M31,66 L31,74 Q31,77 34,77 L42,77" />
+    <path
+        android:strokeColor="#F4F1EC"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M66,77 L74,77 Q77,77 77,74 L77,66" />
+    <!-- Clock dial & amber shutter accent -->
+    <path
+        android:strokeColor="#E89252"
+        android:strokeWidth="3.5"
+        android:pathData="M54,40 A14,14 0 1,1 53.99,40 Z" />
+    <path
+        android:strokeColor="#F4F1EC"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M54,46 L54,54 L60,57" />
+</vector>

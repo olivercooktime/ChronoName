@@ -1,0 +1,16 @@
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+
+# Local environment config
+local.properties
+
+# IDE files
+.idea/
+*.iml
+.DS_Store
+captures/
+.cxx/
+*.jks
+*.keystore
