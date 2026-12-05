@@ -72,11 +72,14 @@ jobs:
           SHORT_SHA: ${{ github.sha }}
         run: |
           SHORT_COMMIT="${SHORT_SHA:0:7}"
+          cat <<EOF > release_notes.md
+          自动构建的精简版 Release APK（Android 14+，小米 14 适配），已使用内置签名，可直接下载安装。
+
+          - 版本：\`${TAG}\`
+          - 提交：\`${SHORT_COMMIT}\` — ${COMMIT_MSG}
+          EOF
           gh release create "$TAG" "$APK_NAME" \
             --target "$SHORT_SHA" \
             --title "ChronoName ${TAG}" \
-            --notes "自动构建的精简版 Release APK（Android 14+，小米 14 适配），已使用内置签名，可直接下载安装。
-
-- 版本：\`${TAG}\`
-- 提交：\`${SHORT_COMMIT}\` — ${COMMIT_MSG}" \
+            --notes-file release_notes.md \
             --latest
