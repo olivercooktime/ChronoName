@@ -27,28 +27,56 @@ jobs:
         with:
           gradle-version: '8.8'
 
+      - name: Compute release version
+        id: version
+        run: |
+          BASE_VERSION="1.1"
+          RUN_NUM="${{ github.run_number }}"
+          RUN_ATTEMPT="${{ github.run_attempt }}"
+          VERSION_NAME="${BASE_VERSION}.${RUN_NUM}"
+          TAG="v${VERSION_NAME}"
+          if [ "$RUN_ATTEMPT" -gt 1 ]; then
+            TAG="${TAG}-r${RUN_ATTEMPT}"
+          fi
+          APK_NAME="ChronoName-${TAG}-release.apk"
+          COMMIT_MSG="$(git log -1 --pretty=%s)"
+          echo "version_code=${RUN_NUM}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "commit_msg=${COMMIT_MSG}" >> "$GITHUB_OUTPUT"
+
       - name: Run unit tests and build Release APK
-        run: gradle testDebugUnitTest assembleRelease --no-daemon
+        run: |
+          gradle testDebugUnitTest assembleRelease \
+            -PappVersionCode="${{ steps.version.outputs.version_code }}" \
+            -PappVersionName="${{ steps.version.outputs.version_name }}" \
+            --no-daemon
 
       - name: Rename APK for clarity
-        run: cp app/build/outputs/apk/release/app-release.apk ChronoName-release.apk
+        run: cp app/build/outputs/apk/release/app-release.apk "${{ steps.version.outputs.apk_name }}"
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ChronoName-release-apk
-          path: ChronoName-release.apk
+          name: ChronoName-${{ steps.version.outputs.tag }}-apk
+          path: ${{ steps.version.outputs.apk_name }}
           retention-days: 30
 
-      - name: Publish GitHub Release with direct APK download
+      - name: Publish new versioned GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          APK_NAME: ${{ steps.version.outputs.apk_name }}
+          COMMIT_MSG: ${{ steps.version.outputs.commit_msg }}
+          SHORT_SHA: ${{ github.sha }}
         run: |
-          TAG="latest"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" ChronoName-release.apk --clobber
-          else
-            gh release create "$TAG" ChronoName-release.apk \
-              --title "ChronoName Latest APK" \
-              --notes "自动构建的精简版 Release APK（Android 14+，小米 14 适配），已使用内置签名，可直接下载安装。"
-          fi
+          SHORT_COMMIT="${SHORT_SHA:0:7}"
+          gh release create "$TAG" "$APK_NAME" \
+            --target "$SHORT_SHA" \
+            --title "ChronoName ${TAG}" \
+            --notes "自动构建的精简版 Release APK（Android 14+，小米 14 适配），已使用内置签名，可直接下载安装。
+
+- 版本：\`${TAG}\`
+- 提交：\`${SHORT_COMMIT}\` — ${COMMIT_MSG}" \
+            --latest
