@@ -27,17 +27,17 @@ jobs:
         with:
           gradle-version: '8.8'
 
-      - name: Run unit tests and build Debug APK
-        run: gradle testDebugUnitTest assembleDebug --no-daemon
+      - name: Run unit tests and build Release APK
+        run: gradle testDebugUnitTest assembleRelease --no-daemon
 
       - name: Rename APK for clarity
-        run: cp app/build/outputs/apk/debug/app-debug.apk ChronoName-debug.apk
+        run: cp app/build/outputs/apk/release/app-release.apk ChronoName-release.apk
 
       - name: Upload Build Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ChronoName-debug-apk
-          path: ChronoName-debug.apk
+          name: ChronoName-release-apk
+          path: ChronoName-release.apk
           retention-days: 30
 
       - name: Publish GitHub Release with direct APK download
@@ -46,9 +46,9 @@ jobs:
         run: |
           TAG="latest"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" ChronoName-debug.apk --clobber
+            gh release upload "$TAG" ChronoName-release.apk --clobber
           else
-            gh release create "$TAG" ChronoName-debug.apk \
+            gh release create "$TAG" ChronoName-release.apk \
               --title "ChronoName Latest APK" \
-              --notes "自动构建的 Android 14+（小米 14 适配）安装包，可直接下载安装。"
+              --notes "自动构建的精简版 Release APK（Android 14+，小米 14 适配），已使用内置签名，可直接下载安装。"
           fi
